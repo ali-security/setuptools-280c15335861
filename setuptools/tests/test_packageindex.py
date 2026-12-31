@@ -246,6 +246,86 @@ class TestPackageIndex:
         with pytest.warns(UserWarning):
             index.download(url, tmp_path)
 
+    @pytest.mark.parametrize(
+        'url, expected',
+        [
+            # URL-encoded absolute paths
+            (
+                'https://anyhost/%2fhome%2fuser%2f.ssh%2fauthorized_keys',
+                '_home_user_.ssh_authorized_keys',
+            ),
+            ('https://anyhost/%2fetc%2fpasswd', '_etc_passwd'),
+            # URL-encoded parent directory traversal
+            ('https://anyhost/..%2f..%2fetc%2fpasswd', '____etc_passwd'),
+            ('https://anyhost/%2e%2e%2f%2e%2e%2fevil.txt', '____evil.txt'),
+            ('https://anyhost/..%5c..%5cevil.txt', '____evil.txt'),
+            # Windows drive letters
+            ('https://anyhost/D:evil.txt', 'D_evil.txt'),
+            ('https://anyhost/C:%5cevil.txt', 'C__evil.txt'),
+            ('https://anyhost/D:..%5cevil.txt', 'D___evil.txt'),
+        ],
+    )
+    def test_resolve_download_filename_prevents_path_traversal(
+        self, tmp_path, url, expected
+    ):
+        """
+        Malicious URLs must not resolve to a path outside of tmpdir.
+        CVE-2025-47273
+        """
+        PackageIndex = setuptools.package_index.PackageIndex
+        result = PackageIndex._resolve_download_filename(url, str(tmp_path))
+        assert os.path.dirname(result) == str(tmp_path)
+        assert os.path.basename(result) == expected
+
+    @pytest.mark.parametrize(
+        'url, expected',
+        [
+            (
+                'https://files.pythonhosted.org/packages/setuptools-78.1.0.tar.gz',
+                'setuptools-78.1.0.tar.gz',
+            ),
+            ('https://anyhost/foo-1.0.tar.gz#egg=foo', 'foo-1.0.tar.gz'),
+            ('https://anyhost/foo..bar-1.0.tar.gz', 'foo..bar-1.0.tar.gz'),
+            ('https://anyhost/foo-1.0.egg.zip', 'foo-1.0.egg'),
+            ('https://anyhost/', '__downloaded__'),
+        ],
+    )
+    def test_resolve_download_filename_legitimate(self, tmp_path, url, expected):
+        PackageIndex = setuptools.package_index.PackageIndex
+        result = PackageIndex._resolve_download_filename(url, str(tmp_path))
+        assert result == os.path.join(str(tmp_path), expected)
+
+    def test_resolve_download_filename_rejects_escape(self, tmp_path, monkeypatch):
+        """
+        Even if sanitization were bypassed, a filename resolving outside
+        of tmpdir is rejected. CVE-2025-47273
+        """
+        PackageIndex = setuptools.package_index.PackageIndex
+        monkeypatch.setattr(PackageIndex, '_sanitize', staticmethod(lambda name: name))
+        url = 'https://anyhost/%2fetc%2fpasswd'
+        with pytest.raises(ValueError, match="Invalid filename"):
+            PackageIndex._resolve_download_filename(url, str(tmp_path))
+
+    @pytest.mark.parametrize(
+        'url',
+        [
+            'https://anyhost/%2fhome%2fuser%2f.ssh%2fauthorized_keys',
+            'https://anyhost/..%2f..%2fevil.txt',
+            'https://anyhost/C:%5cevil.txt',
+            'git+https://anyhost/%2fetc%2fcron.d%2fevil',
+        ],
+    )
+    def test_download_stays_in_tmpdir(self, tmp_path, monkeypatch, url):
+        """
+        PackageIndex.download must never write outside of tmpdir.
+        CVE-2025-47273
+        """
+        index = setuptools.package_index.PackageIndex()
+        monkeypatch.setattr(index, '_download_vcs', lambda url, filename: None)
+        monkeypatch.setattr(index, '_download_other', lambda url, filename: filename)
+        result = index.download(url, tmp_path)
+        assert os.path.dirname(result) == str(tmp_path)
+
 
 class TestContentCheckers:
     def test_md5(self):
